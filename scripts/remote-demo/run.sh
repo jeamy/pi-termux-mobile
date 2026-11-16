@@ -26,7 +26,9 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$DEVICE" ] || { echo "--device SERIAL is required (adb devices)" >&2; exit 2; }
 [ -n "$PHONE_IP" ] || { echo "--phone-ip is required (the phone\'s WLAN address; the coordinator pins the phone by it)" >&2; exit 2; }
-[ -f "$PHI/test/testbed/device/b9-coordinator.ts" ] || { echo "phi-spaces checkout not found at $PHI (--phi-spaces)" >&2; exit 2; }
+# the package is spaces/ of the checkout since its directory split, the checkout itself before
+if [ -f "$PHI/spaces/test/testbed/device/b9-coordinator.ts" ]; then PKG="$PHI/spaces"; else PKG="$PHI"; fi
+[ -f "$PKG/test/testbed/device/b9-coordinator.ts" ] || { echo "phi-spaces checkout not found at $PHI (--phi-spaces)" >&2; exit 2; }
 mkdir -p "$DIR/agent"
 echo "demo directory: $DIR"
 
@@ -39,7 +41,7 @@ wait_for() { # file pattern seconds
 }
 
 echo "▸ coordinator on $LAN (phone pinned by $PHONE_IP), Space 'remote' for the agent host"
-( cd "$PHI" && B9_REMOTE_SOCKET="$DIR/remote.sock" exec node --experimental-strip-types --no-warnings \
+( cd "$PKG" && B9_REMOTE_SOCKET="$DIR/remote.sock" exec node --experimental-strip-types --no-warnings \
     test/testbed/device/b9-coordinator.ts "$DIR/coordinator" "$LAN" "$PHONE_IP" ) > "$DIR/coordinator.log" 2>&1 &
 PIDS+=($!)
 wait_for "$DIR/coordinator.log" '"ready":true' 60

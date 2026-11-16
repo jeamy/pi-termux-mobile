@@ -11,13 +11,16 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(os.environ.get('PHI_SPACES_SOURCE', str(ROOT.parent / 'phi-spaces'))).resolve()
+# The phi-spaces package: spaces/ in a checkout since its directory split (phi-spaces docs/umstellung-verzeichnisse.en.md),
+# the checkout itself in an older one. Its bundle script and its Cargo workspace (rust/) are there.
+PACKAGE = SOURCE / 'spaces' if (SOURCE / 'spaces/scripts/bundle-mobile.mjs').is_file() else SOURCE
 RUNTIME = ROOT / 'runtime'
 ASSETS = ROOT / 'android/app/src/main/assets'
 FILES = ['server.mjs', 'common.mjs', 'remote-env.mjs', 'env-server.mjs', 'pi-serverd.mjs',
          'space-keystore.mjs', 'spaces-mobile.mjs', 'remote-client.mjs', 'remote-provision.mjs', 'remote-state.mjs', 'remote-calls.mjs', 'phi-spaces.mjs', 'package.json',
          'package-lock.json', 'public', 'node_modules', 'space-examples']
 
-source_available = (SOURCE / 'scripts/bundle-mobile.mjs').is_file()
+source_available = (PACKAGE / 'scripts/bundle-mobile.mjs').is_file()
 if not source_available:
     print(f'WARNING: phi-spaces source checkout missing or incompatible: {SOURCE}; '
           'using existing mobile bundles without refreshing them. Set PHI_SPACES_SOURCE to enable refresh.',
@@ -38,7 +41,7 @@ for name in FILES:
             if sibling not in FILES:
                 raise SystemExit(f'{name} imports ./{sibling}, which is not packaged: add it to FILES in scripts/prepare-runtime.py')
 if source_available:
-    subprocess.run(['npm', 'run', 'bundle'], cwd=SOURCE, check=True,
+    subprocess.run(['npm', 'run', 'bundle'], cwd=PACKAGE, check=True,
                    env={**os.environ, 'PHI_SPACES_MOBILE_ROOT': str(ROOT)})
 if not (RUNTIME / 'phi-spaces.mjs').is_file():
     raise SystemExit('Required mobile bundle missing: phi-spaces.mjs; prepare it from a phi-spaces source checkout first')
@@ -54,14 +57,14 @@ def space_server():
         return
     ndk = sorted((ROOT / 'tools/android-sdk/ndk').glob('*/toolchains/llvm/prebuilt/linux-x86_64/bin'))
     built = os.environ.get('PHI_SPACE_SERVER_BINARY')
-    if not built and source_available and ndk and (SOURCE / 'rust/Cargo.toml').is_file():
+    if not built and source_available and ndk and (PACKAGE / 'rust/Cargo.toml').is_file():
         bin_dir = ndk[-1]
         clang = str(bin_dir / 'aarch64-linux-android24-clang')
         subprocess.run(['cargo', 'build', '--release', '--locked', '--target', 'aarch64-linux-android', '-p', 'phi-space-server'],
-                       cwd=SOURCE / 'rust', check=True,
+                       cwd=PACKAGE / 'rust', check=True,
                        env={**os.environ, 'CC_aarch64_linux_android': clang, 'AR_aarch64_linux_android': str(bin_dir / 'llvm-ar'),
                             'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER': clang})
-        built = str(SOURCE / 'rust/target/aarch64-linux-android/release/phi-space-server')
+        built = str(PACKAGE / 'rust/target/aarch64-linux-android/release/phi-space-server')
     if not built:
         if not target.is_file():
             print('WARNING: phi-space-server not built (no phi-spaces source, NDK or cargo); packaging without the space server',
