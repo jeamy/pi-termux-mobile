@@ -1070,6 +1070,7 @@ __export(core_exports, {
   plain: () => plain,
   previewOf: () => previewOf,
   probe: () => probe,
+  purgeArchived: () => purgeArchived,
   purgeTasks: () => purgeTasks,
   recoverRunGate: () => recoverRunGate,
   releaseRestoredEntry: () => releaseRestoredEntry,
@@ -2137,6 +2138,24 @@ function purgeTasks(s, now, template2) {
   }
   touch2(s, now);
   return tasks.length;
+}
+function purgeArchived(s, now, max = 256) {
+  assertAdminIdle(s);
+  if (!s.archived) throw new PermissionError("purge needs an archived Space; archive it first");
+  if (s.membership && s.membership.state !== "detached") throw new PermissionError(`it is a federation Member (${s.membership.state}); removeMember first`);
+  if (Object.values(s.runGates ?? {}).some((g) => g.state !== "stopped" || g.recovery)) throw new TransactionError("a run on it is not stopped");
+  settle(s, now);
+  if (Object.keys(s.txns).length) throw new TransactionError("it has open transactions");
+  if (!Number.isInteger(max) || max < 1) throw new IllegalArgumentError("max must be a positive integer");
+  if (s.entries.some((e) => e.takenBy !== null || e.writtenUnder !== null || e.readBy.length)) throw new TransactionError("it holds reserved entries");
+  const batch = s.entries.slice(0, max);
+  charge(s, batch.reduce((n, e) => n + publishCost(s, e), 0));
+  for (const e of batch) {
+    logDel(s, now, e.id);
+    s.entries.splice(s.entries.indexOf(e), 1);
+  }
+  touch2(s, now);
+  return { purged: batch.length, left: s.entries.length };
 }
 function runOf(s, types, fields) {
   for (const p of s.completionProfiles ?? []) if (p.gateField !== void 0 && types.includes(p.taskType)) {
@@ -12480,7 +12499,38 @@ var SpaceLifecycle = class {
       return plain(result);
     }, this.o.ctx);
   }
+  /** Empties an archived Space before its deletion, one bounded batch per call (`core.purgeArchived`); the same
+   *  command ID repeats the batch's answer. Export the entries first (`exportSpaceEntries`). */
+  async purgeArchived(q) {
+    if (!q || !ID3.test(q.commandId) || typeof q.spaceId !== "string") throw new IllegalArgumentError("invalid purge request");
+    const hash9 = hashOf3({ action: "purge", spaceId: q.spaceId, max: q.max ?? null });
+    return this.o.host.commit(async (tx) => {
+      const j = await tx.doc(SpaceLifecycleJournal), old = j.commands[q.commandId];
+      if (old) {
+        if (old.hash !== hash9) throw new IllegalArgumentError("command ID was used for another lifecycle request");
+        return plain(old.result);
+      }
+      if (Object.keys(j.commands).length >= 4096) throw new ResourceExhausted("lifecycle journal is full");
+      const now = (this.o.now ?? Date.now)(), r = await tx.doc(Registry), info = r.spaces[q.spaceId];
+      if (!info || info.deletedAt) throw new IllegalArgumentError(`no Space ${q.spaceId} on this host`);
+      if (info.spaceId === r.defaultSpaceId || info.alias === DEFAULT_ALIAS || info.alias === CONTROL_SPACE) throw new PermissionError("the default and the control Space have no lifecycle");
+      const s = await spaceDoc(tx, info.spaceId, now);
+      const { purged, left } = purgeArchived(s, now, q.max ?? 256);
+      const result = { commandId: q.commandId, spaceId: info.spaceId, alias: info.alias, purged, left };
+      j.commands[q.commandId] = { hash: hash9, result };
+      return plain(result);
+    }, this.o.ctx);
+  }
 };
+async function exportSpaceEntries(o, spaceId, max = 1e5) {
+  return o.host.commit(async (tx) => {
+    const r = await tx.doc(Registry), info = r.spaces[spaceId];
+    if (!info || info.deletedAt) throw new IllegalArgumentError(`no Space ${spaceId} on this host`);
+    const now = (o.now ?? Date.now)(), s = await spaceDoc(tx, info.spaceId, now);
+    const entries = s.entries.slice(0, max).map((e) => plain({ id: e.id, types: e.types, fields: e.fields, owner: e.owner ?? null, expires: e.expires ?? null }));
+    return { spaceId: info.spaceId, alias: info.alias, at: now, entries, complete: s.entries.length <= max };
+  }, o.ctx);
+}
 var bytes9 = (kind, v) => Buffer.from(`phi-spaces/space-lifecycle-${kind}/v1
 ` + canonicalJson(v));
 async function signLifecycle(kind, value, issuer, signer) {
@@ -19123,6 +19173,7 @@ export {
   entryChangeId,
   eventPump,
   execRunner,
+  exportSpaceEntries,
   fenceHostBoot,
   fileFenceState,
   fileTokenProvider,
