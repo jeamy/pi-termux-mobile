@@ -7,14 +7,14 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "node --test test-i18n.mjs test-earendil-upgrade.mjs test-remote-provision.mjs test-remote-state.mjs test-remote-regressions.mjs test-remote-space.mjs"
+    "test": "node --test test-i18n.mjs test-earendil-upgrade.mjs test-pi-pins.mjs test-remote-provision.mjs test-remote-state.mjs test-remote-regressions.mjs test-remote-space.mjs"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
-    "@earendil-works/pi-schema": "1.5.2",
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "ws": "^8.18.3"

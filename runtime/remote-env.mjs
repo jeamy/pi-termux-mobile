@@ -125,7 +125,9 @@ export class RemoteExecutionEnv {
     return this.#fsOp('append', p, { contentB64: Buffer.from(content).toString('base64') }, context);
   }
   async truncateFile(p, size, context) { return this.#fsOp('truncate', p, { size }, context); }
-  async flushFile() { /* remote fs is synchronous per request */ }
+  // The remote fs completes each write within its request; pi 1.8+ requires both flushes on a FileSystem.
+  async flushFile() { return { ok: true, value: undefined }; }
+  async flushDir() { return { ok: true, value: undefined }; }
   async renameFile(s, d, context) { return this.#fsOp('rename', s, { dest: this.#abs(d) }, context); }
   async fileInfo(p, context) {
     const r = await this.#call('fs', { op: 'info', path: this.#abs(p) }, context);

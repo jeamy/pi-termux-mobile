@@ -1469,6 +1469,7 @@ function announce(s, now, entry, txn, as) {
   }
   checkSize("entry", entry.fields, lim);
   const rec = { id: peekId(s, "e"), type: entry.type, types: [.../* @__PURE__ */ new Set([entry.type, ...entry.types ?? []])], fields: clone(entry.fields), expires: now, writtenUnder: null, takenBy: null, readBy: [], owner: as ?? null };
+  reserve(s, txn, jsonBytes(transientOp(rec)), lim);
   s.nextId++;
   touch2(s, now);
   if (txn === null) record(s, now, transientOp(rec), lim.maxLogBytes);
@@ -3640,6 +3641,44 @@ var init_client = __esm({
   }
 });
 
+// src/keys.ts
+import { createHash as createHash2, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+function privateFile(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const s = fstatSync(fd), current = lstatSync(path);
+    if (!s.isFile() || current.isSymbolicLink() || s.ino !== current.ino || s.dev !== current.dev || s.nlink !== 1 || process.getuid && s.uid !== process.getuid() || (s.mode & 63) !== 0) throw new Error("provisioned file must be a regular private file (0600)");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+function provisionFileSigner(path, algorithm = "ed25519") {
+  if (!["ed25519", "ecdsa-p256"].includes(algorithm)) throw new Error("unsupported key algorithm");
+  const pair = algorithm === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("ec", { namedCurve: "P-256" });
+  mkdirSync(dirname(path), { recursive: true, mode: 448 });
+  writeFileSync(path, JSON.stringify({ algorithm, privateKey: pair.privateKey.export({ format: "pem", type: "pkcs8" }) }) + "\n", { flag: "wx", mode: 384 });
+  return loadFileSigner(path);
+}
+function loadFileSigner(path) {
+  const record2 = JSON.parse(privateFile(path).toString("utf8"));
+  if (!["ed25519", "ecdsa-p256"].includes(record2.algorithm) || typeof record2.privateKey !== "string") throw new Error("invalid provisioned key");
+  const key2 = createPrivateKey(record2.privateKey), algorithm = record2.algorithm;
+  if (algorithm === "ed25519" ? key2.asymmetricKeyType !== "ed25519" : key2.asymmetricKeyType !== "ec" || key2.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("key algorithm mismatch");
+  const der = createPublicKey(key2).export({ format: "der", type: "spki" });
+  const publicKey = Buffer.from(algorithm === "ed25519" ? der.subarray(12) : der).toString("base64");
+  return { algorithm, publicKey, keyId: keyFingerprint(publicKey), sign: (data) => sign(algorithm === "ed25519" ? null : "sha256", Buffer.from(data), key2) };
+}
+var keyFingerprint;
+var init_keys = __esm({
+  "src/keys.ts"() {
+    "use strict";
+    keyFingerprint = (publicKey) => createHash2("sha256").update(Buffer.from(publicKey, "base64")).digest("hex").slice(0, 32);
+  }
+});
+
 // src/auth.ts
 import { createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, randomBytes as randomBytes5, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 function verifySignature(rec, challenge, signature) {
@@ -3662,7 +3701,7 @@ function generateKey(algorithm, keyId) {
   const pub = Buffer.from(publicKey.export({ format: "der", type: "spki" })).toString("base64");
   return { publicKey: pub, signer: { keyId, algorithm, publicKey: pub, sign: (d) => cryptoSign("sha256", Buffer.from(d), privateKey) } };
 }
-var AUTH_PROTOCOL, CHALLENGE_TTL_MS, MemoryKeyDirectory, ED25519_SPKI_PREFIX, publicKeyObject, DOMAIN, signedBytes, DEFAULT_PRIVILEGED, reply, bad, stateOf, ProvingService;
+var AUTH_PROTOCOL, CHALLENGE_TTL_MS, MemoryKeyDirectory, ED25519_SPKI_PREFIX, publicKeyObject, DOMAIN, signedBytes, signatureOf, DEFAULT_PRIVILEGED, reply, bad, stateOf, ProvingService;
 var init_auth = __esm({
   "src/auth.ts"() {
     "use strict";
@@ -3697,6 +3736,7 @@ ${keyId}`);
     };
     DOMAIN = "phi-spaces/auth/v1\n";
     signedBytes = (challenge) => Buffer.from(DOMAIN + canonicalJson(challenge), "utf8");
+    signatureOf = async (signer, message) => Buffer.from(await signer.sign(message)).toString("base64");
     DEFAULT_PRIVILEGED = ["admin", "router", "replicator", "supervisor", "host"];
     reply = (r) => r;
     bad = (code, message) => reply({ ok: false, error: { code, message } });
@@ -5924,7 +5964,7 @@ function verifyDetached(algorithm, publicKey, message, signature) {
     return false;
   }
 }
-var bytes2, RESOLUTION, GrantDenied, GrantAuthority, GrantVerifier, signatureOf, signedBy;
+var bytes2, RESOLUTION, GrantDenied, GrantAuthority, GrantVerifier, signedBy;
 var init_grants = __esm({
   "src/grants.ts"() {
     "use strict";
@@ -5965,7 +6005,7 @@ var init_grants = __esm({
         if (agentId !== void 0 && (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(agentId) || !proof || !roles.includes("host"))) throw new GrantDenied("only a proven host may grant its own local agent namespace");
         const now = (this.o.now ?? Date.now)();
         const grant2 = { id: randomBytes7(16).toString("hex"), authorityId: this.o.authorityId, issuerHostId: this.o.hostId, principal: agentId === void 0 ? id3.principal : { peerId: id3.principal.peerId, agentId }, ...proof ? { keyId: proof.keyId } : {}, scope, roles, issuedAt: now, expiresAt: now + (this.o.ttlMs ?? 6e4), purpose };
-        return { grant: grant2, algorithm: this.o.signer.algorithm, signature: Buffer.from(await this.o.signer.sign(bytes2(grant2))).toString("base64") };
+        return { grant: grant2, algorithm: this.o.signer.algorithm, signature: await signatureOf(this.o.signer, bytes2(grant2)) };
       }
     };
     GrantVerifier = class {
@@ -5997,7 +6037,6 @@ var init_grants = __esm({
         } };
       }
     };
-    signatureOf = async (signer, message) => Buffer.from(await signer.sign(message)).toString("base64");
     signedBy = (t, pin, message) => !!t && typeof t === "object" && t.issuer === pin.issuer && t.algorithm === pin.algorithm && typeof t.signature === "string" && verifyDetached(pin.algorithm, pin.publicKey, message, t.signature);
   }
 });
@@ -6106,7 +6145,7 @@ function validKey(algorithm, publicKey) {
     return false;
   }
 }
-var CONTROL_SPACE, findControlSpace, ENROLL_TTL_MS, MAX_FAILED_ATTEMPTS, ATTEMPT_INTERVAL_MS, UNPAIRED_ROLE, ENROLLABLE_ROLES, BootstrapClosed, EnrollError, newEnrollToken, hashToken, enrollQr, keyFingerprint, fieldsOf, asEnroll, openEnroll, findEnroll, checkHash, SpaceKeyDirectory, refuse, EnrollmentService;
+var CONTROL_SPACE, findControlSpace, ENROLL_TTL_MS, MAX_FAILED_ATTEMPTS, ATTEMPT_INTERVAL_MS, UNPAIRED_ROLE, ENROLLABLE_ROLES, BootstrapClosed, EnrollError, newEnrollToken, hashToken, enrollQr, fieldsOf, asEnroll, openEnroll, findEnroll, checkHash, SpaceKeyDirectory, refuse, EnrollmentService;
 var init_enroll = __esm({
   "src/enroll.ts"() {
     "use strict";
@@ -6116,6 +6155,7 @@ var init_enroll = __esm({
     init_spaces();
     init_spaces();
     init_auth();
+    init_keys();
     CONTROL_SPACE = "control";
     findControlSpace = async (host, ctx) => (await listSpaces(host, ctx)).find((i) => i.alias === CONTROL_SPACE);
     ENROLL_TTL_MS = 5 * 6e4;
@@ -6130,7 +6170,6 @@ var init_enroll = __esm({
     newEnrollToken = () => randomBytes9(32).toString("base64url");
     hashToken = (token) => createHash4("sha256").update(token, "utf8").digest("hex");
     enrollQr = (o) => JSON.stringify({ v: 1, endpoint: o.endpoint, space: o.controlSpaceId, token: o.token });
-    keyFingerprint = (publicKey) => createHash4("sha256").update(Buffer.from(publicKey, "base64")).digest("hex").slice(0, 32);
     fieldsOf = (e) => e.fields;
     asEnroll = (e) => fieldsOf(e);
     openEnroll = (now, o, role, scope, bootstrap) => ({ tokenHash: o.tokenHash, role, scope, allowedPeerId: o.allowedPeerId, expiresAt: now + Math.min(o.ttlMs ?? ENROLL_TTL_MS, ENROLL_TTL_MS), attempts: 0, bootstrap, state: "open" });
@@ -6453,37 +6492,7 @@ init_core();
 init_meter();
 init_client();
 init_context();
-
-// src/keys.ts
-import { createHash as createHash2, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-function privateFile(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const s = fstatSync(fd), current = lstatSync(path);
-    if (!s.isFile() || current.isSymbolicLink() || s.ino !== current.ino || s.dev !== current.dev || s.nlink !== 1 || process.getuid && s.uid !== process.getuid() || (s.mode & 63) !== 0) throw new Error("provisioned file must be a regular private file (0600)");
-    return readFileSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
-function provisionFileSigner(path, algorithm = "ed25519") {
-  if (!["ed25519", "ecdsa-p256"].includes(algorithm)) throw new Error("unsupported key algorithm");
-  const pair = algorithm === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("ec", { namedCurve: "P-256" });
-  mkdirSync(dirname(path), { recursive: true, mode: 448 });
-  writeFileSync(path, JSON.stringify({ algorithm, privateKey: pair.privateKey.export({ format: "pem", type: "pkcs8" }) }) + "\n", { flag: "wx", mode: 384 });
-  return loadFileSigner(path);
-}
-function loadFileSigner(path) {
-  const record2 = JSON.parse(privateFile(path).toString("utf8"));
-  if (!["ed25519", "ecdsa-p256"].includes(record2.algorithm) || typeof record2.privateKey !== "string") throw new Error("invalid provisioned key");
-  const key2 = createPrivateKey(record2.privateKey), algorithm = record2.algorithm;
-  if (algorithm === "ed25519" ? key2.asymmetricKeyType !== "ed25519" : key2.asymmetricKeyType !== "ec" || key2.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("key algorithm mismatch");
-  const der = createPublicKey(key2).export({ format: "der", type: "spki" });
-  const publicKey = Buffer.from(algorithm === "ed25519" ? der.subarray(12) : der).toString("base64");
-  return { algorithm, publicKey, keyId: createHash2("sha256").update(Buffer.from(publicKey, "base64")).digest("hex").slice(0, 32), sign: (data) => sign(algorithm === "ed25519" ? null : "sha256", Buffer.from(data), key2) };
-}
+init_keys();
 
 // src/recovery-register.ts
 init_canonical();
@@ -6633,7 +6642,14 @@ var SqliteRecoveryRegister = class {
 // src/socket.ts
 init_core();
 import net from "node:net";
-import { chmodSync as chmodSync2, lstatSync as lstatSync3, unlinkSync } from "node:fs";
+import { chmodSync as chmodSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync3, unlinkSync } from "node:fs";
+import { dirname as dirname3 } from "node:path";
+var bareIp = (ip) => ip.replace(/^::ffff:/i, "");
+function privateSocketDir(path, what) {
+  mkdirSync3(dirname3(path), { recursive: true, mode: 448 });
+  const parent = lstatSync3(dirname3(path));
+  if (!parent.isDirectory() || parent.isSymbolicLink() || (parent.mode & 63) !== 0) throw new Error(`${what} socket directory must be private`);
+}
 var REFUSED = new Error("refused");
 var MAX_QUEUED_FRAMES = 4;
 var HEADER = 8;
@@ -6891,12 +6907,8 @@ function socketTransport(target, o = {}) {
 }
 
 // src/register-service.ts
-import { mkdirSync as mkdirSync3, lstatSync as lstatSync4 } from "node:fs";
-import { dirname as dirname3 } from "node:path";
 async function serveRegister(register, path, o = {}) {
-  mkdirSync3(dirname3(path), { recursive: true, mode: 448 });
-  const parent = lstatSync4(dirname3(path));
-  if (!parent.isDirectory() || parent.isSymbolicLink() || (parent.mode & 63) !== 0) throw new Error("register socket directory must be private");
+  privateSocketDir(path, "register");
   return serveSpace({ async handleText(text2) {
     try {
       const c = JSON.parse(text2);
@@ -6946,13 +6958,13 @@ var SocketRecoveryRegister = class {
 };
 
 // src/recovery-service.ts
+init_auth();
 init_grants();
 init_canonical();
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { mkdirSync as mkdirSync4, lstatSync as lstatSync5 } from "node:fs";
-import { dirname as dirname4 } from "node:path";
 
 // src/recovery.ts
+init_auth();
 init_canonical();
 init_grants();
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -6989,7 +7001,7 @@ var RecoveryCoordinator = class {
       transition = { ...o, newAuthorityId: `a-${randomUUID2()}` };
       await this.register.compareAndSet(key2, current.version, { authorityId: transition.newAuthorityId, hostId: transition.targetHostId, supervisorKey: transition.supervisorKey, state: "transitioning", lineage: { ...lineage, [o.expectedAuthorityId]: transition } });
     }
-    return { transition, algorithm: this.signer.algorithm, signature: Buffer.from(await this.signer.sign(signed(transition))).toString("base64") };
+    return { transition, algorithm: this.signer.algorithm, signature: await signatureOf(this.signer, signed(transition)) };
   }
 };
 async function installAuthorityTransition(local, external, proof, pinned) {
@@ -7014,9 +7026,7 @@ async function verifyAuthorityTransition(external, proof, pinned) {
 var recoveryBytes = (call) => Buffer.from("phi-spaces/recovery-rpc/v1\n" + canonicalJson(call));
 var SUPERVISOR = /* @__PURE__ */ new Set(["restoreDataSpace", "advanceRestore", "restoreStatus", "releaseRestored", "controlAck"]);
 async function serveRecovery(o) {
-  mkdirSync4(dirname4(o.path), { recursive: true, mode: 448 });
-  const parent = lstatSync5(dirname4(o.path));
-  if (!parent.isDirectory() || parent.isSymbolicLink() || (parent.mode & 63) !== 0) throw new Error("recovery socket directory must be private");
+  privateSocketDir(o.path, "recovery");
   const replies = /* @__PURE__ */ new Map();
   return serveSpace({ async handleText(text2) {
     try {
@@ -7056,7 +7066,7 @@ var RecoveryClient = class {
   }
   async call(method, args, requestId = randomUUID3()) {
     const now = (this.o.now ?? Date.now)(), call = { hostId: this.o.hostId, requestId, method, args, issuedAt: now, expiresAt: now + 6e4 };
-    const envelope = { call, algorithm: this.o.signer.algorithm, signature: Buffer.from(await this.o.signer.sign(recoveryBytes(call))).toString("base64") };
+    const envelope = { call, algorithm: this.o.signer.algorithm, signature: await signatureOf(this.o.signer, recoveryBytes(call)) };
     let timer;
     try {
       const reply2 = JSON.parse(await Promise.race([this.transport.request(JSON.stringify(envelope)), new Promise((_, reject) => {
@@ -7401,7 +7411,7 @@ function dataRecoveryHandler(controller) {
 init_auth();
 var DirectoryDown = class extends Error {
 };
-var bare = (ip) => ip.replace(/^::ffff:/i, "");
+var bare = bareIp;
 var NetbirdDirectory = class {
   o;
   byIp = /* @__PURE__ */ new Map();
@@ -7605,10 +7615,11 @@ function validateErasureBarrier(record2, spaceId, state, now) {
 
 // src/configured-root.ts
 init_enroll();
-import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
-import { existsSync, writeFileSync as writeFileSync2, renameSync } from "node:fs";
+init_keys();
 init_canonical();
 init_spaces();
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
+import { existsSync, writeFileSync as writeFileSync2, renameSync } from "node:fs";
 
 // src/boot.ts
 init_canonical();
@@ -7705,6 +7716,7 @@ function installBootGuard(host, ctx, o) {
 }
 
 // src/delegation.ts
+init_auth();
 init_types();
 init_documents();
 init_canonical();
@@ -7818,7 +7830,7 @@ var RouterLeaseAuthority = class {
       lease,
       issuer: this.o.peerId,
       algorithm: this.o.signer.algorithm,
-      signature: Buffer.from(await this.o.signer.sign(bytes3("router-lease", lease))).toString("base64")
+      signature: await signatureOf(this.o.signer, bytes3("router-lease", lease))
     };
   }
   async notice(policyVersion) {
@@ -7839,7 +7851,7 @@ var RouterLeaseAuthority = class {
       notice,
       issuer: this.o.peerId,
       algorithm: this.o.signer.algorithm,
-      signature: Buffer.from(await this.o.signer.sign(bytes3("epoch-notice", notice))).toString("base64")
+      signature: await signatureOf(this.o.signer, bytes3("epoch-notice", notice))
     };
   }
 };
@@ -7848,7 +7860,7 @@ async function signDelegation(signer, d) {
     delegation: d,
     keyId: signer.keyId,
     algorithm: signer.algorithm,
-    signature: Buffer.from(await signer.sign(bytes3("delegation", d))).toString("base64")
+    signature: await signatureOf(signer, bytes3("delegation", d))
   };
 }
 function delegationForCall(o) {
@@ -8076,6 +8088,9 @@ function partitionRouterId(id3, partition) {
 // src/profile-transition.ts
 init_canonical();
 
+// src/federation-policy.ts
+init_auth();
+
 // src/profile-transition-doc.ts
 init_documents();
 var ProfileTransitions = defineDocFamily({ kind: "phi-spaces.profile-transitions", version: 1, scope: "session", family: true, initial: () => ({ operations: {} }) });
@@ -8136,7 +8151,7 @@ var FederationPolicyAuthority = class {
       policy,
       issuer: this.o.peerId,
       algorithm: this.o.signer.algorithm,
-      signature: Buffer.from(await this.o.signer.sign(policyBytes(policy))).toString("base64")
+      signature: await signatureOf(this.o.signer, policyBytes(policy))
     };
   }
 };
@@ -8435,7 +8450,7 @@ var RemoteSpace = class {
   async rotateKey(challenge, replacement, prepared) {
     if (!this.o.signer) throw new UnsupportedOperation("rotation needs the old signer");
     const bytes13 = (await Promise.resolve().then(() => (init_rotation(), rotation_exports))).rotationBytes(challenge);
-    const args = { challenge, oldSignature: Buffer.from(await this.o.signer.sign(bytes13)).toString("base64"), newSignature: Buffer.from(await replacement.sign(bytes13)).toString("base64") };
+    const args = { challenge, oldSignature: await signatureOf(this.o.signer, bytes13), newSignature: await signatureOf(replacement, bytes13) };
     const request = prepared?.request ?? { generation: (await this.send({ method: "rotationGeneration" })).generation, requestId: this.o.newRequestId() };
     await prepared?.beforeSend?.(request);
     return await this.send({ method: "rotateKey", args, request }, () => new OutcomeUnknown(request, "the rotation answer was lost"));
@@ -8465,7 +8480,7 @@ var RemoteSpace = class {
     if (ch.gateHostId !== this.o.expectedGateHostId) throw new RemoteError("AuthorityMismatch", `the challenge comes from host ${ch.gateHostId}, not from ${this.o.expectedGateHostId}`);
     if (ch.observedPeerId !== this.o.ownPeerId) throw new RemoteError("AuthorityMismatch", `the host saw peer ${ch.observedPeerId} on this connection, not ${this.o.ownPeerId}: a challenge for another peer is not signed`);
     const { expiresAt: _expires, ...challenge } = ch;
-    return { challenge, signature: Buffer.from(await signer.sign(signedBytes(challenge))).toString("base64") };
+    return { challenge, signature: await signatureOf(signer, signedBytes(challenge)) };
   }
   /**
    * Pair this device (4.5): prove possession of the NEW key by signing the host's challenge and hand over the one-time token.
@@ -10947,6 +10962,7 @@ async function createFederationController(o) {
 }
 
 // src/replica-notice.ts
+init_auth();
 init_canonical();
 init_grants();
 init_core();
@@ -10954,8 +10970,8 @@ init_core();
 
 // src/primary-sync.ts
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
-import { mkdirSync as mkdirSync5, lstatSync as lstatSync6, chmodSync as chmodSync3 } from "node:fs";
-import { dirname as dirname5 } from "node:path";
+import { mkdirSync as mkdirSync4, lstatSync as lstatSync4, chmodSync as chmodSync3 } from "node:fs";
+import { dirname as dirname4 } from "node:path";
 
 // src/store/own-sync-codec.ts
 var PREFIX = "sync-marker:";
@@ -11079,9 +11095,9 @@ var PrimarySyncJournal = class {
     this.maxIntentBytes = o.maxIntentBytes ?? 256 * 1024;
     this.maxHistoryBytes = o.maxHistoryBytes ?? 64 * 1024 * 1024;
     if (!integer(this.maxIntentBytes) || this.maxIntentBytes < 32768 || this.maxIntentBytes > 1024 * 1024 || !integer(this.maxHistoryBytes) || this.maxHistoryBytes < this.maxIntentBytes || this.maxHistoryBytes > 1024 * 1024 * 1024) throw new PrimarySyncBlocked("invalid journal bounds");
-    mkdirSync5(dirname5(path), { recursive: true, mode: 448 });
+    mkdirSync4(dirname4(path), { recursive: true, mode: 448 });
     try {
-      if (lstatSync6(path).isSymbolicLink()) throw new PrimarySyncBlocked("journal must not be a symlink");
+      if (lstatSync4(path).isSymbolicLink()) throw new PrimarySyncBlocked("journal must not be a symlink");
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
     }
@@ -11505,7 +11521,7 @@ function replicaConfigNotice(journal, transitionId, dataIncarnation) {
   throw new PrimarySyncBlocked("the transition has no configuration entry in this chain");
 }
 async function signReplicaConfigNotice(notice, signer) {
-  return { notice, issuer: notice.primaryReplica, algorithm: signer.algorithm, signature: Buffer.from(await signer.sign(bytes6(notice))).toString("base64") };
+  return { notice, issuer: notice.primaryReplica, algorithm: signer.algorithm, signature: await signatureOf(signer, bytes6(notice)) };
 }
 var sameNotice = (n, r, t) => r.recoveryId === n.recoveryId && r.primaryReplica === n.primaryReplica && (r.standbyReplica ?? null) === n.standbyReplica && r.durability === n.durability && t.hostId === n.primaryReplica && t.primaryEpoch === n.primaryEpoch && t.dataIncarnation === n.dataIncarnation;
 async function permitFor(register, n) {
@@ -11625,6 +11641,18 @@ var MAX_CONFIG_BYTES = 16 * 1024;
 var MAX_COMMANDS = 256;
 var MAX_ISSUED = 128;
 var ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$/;
+function roomForCommand(r) {
+  const ids = Object.keys(r.commands);
+  if (ids.length < MAX_COMMANDS) return true;
+  let drop;
+  for (const id3 of ids) {
+    const c = r.commands[id3];
+    if (c.revision <= r.revision && (drop === void 0 || c.revision < r.commands[drop].revision)) drop = id3;
+  }
+  if (drop === void 0) return false;
+  delete r.commands[drop];
+  return true;
+}
 var hashOf = digestJson;
 var refusal = (e) => (e instanceof IllegalArgumentError || e instanceof TransactionError || e instanceof LimitError) && !/is under recovery /.test(e.message);
 var sameIdentity = (a, b) => a.authorityId === b.authorityId && a.incarnation === b.incarnation;
@@ -11720,7 +11748,7 @@ var RunController = class {
       if (r.pending && !supersede) throw new RunBusy(`run ${runId} is still applying ${r.pending.kind} at revision ${r.pending.revision}`);
       const from = { pause: ["running"], resume: ["paused"], stop: ["preparing", "running", "paused"] }[kind];
       if (!from.includes(r.state)) throw new RunGateConflict(`cannot ${kind} run ${runId} while it is ${r.state}`);
-      if (Object.keys(r.commands).length >= MAX_COMMANDS) throw new ResourceExhausted("run command history is full");
+      if (!roomForCommand(r)) throw new ResourceExhausted("run command history is full");
       r.pending = issue(r, { commandId, kind, revision: (r.pending?.revision ?? r.revision) + 1, acks: {}, errors: {}, ...identity ? { identity } : {} });
       r.commands[commandId] = { hash: hash9, kind, revision: r.pending.revision };
     });
@@ -11752,7 +11780,7 @@ var RunController = class {
         r.commands[commandId] = { hash: hash9, kind: "reconcile", revision: r.revision };
         return;
       }
-      if (Object.keys(r.commands).length >= MAX_COMMANDS) throw new ResourceExhausted("run command history is full");
+      if (!roomForCommand(r)) throw new ResourceExhausted("run command history is full");
       const abandoned = r.pending ? { commandId: r.pending.commandId, kind: r.pending.kind, revision: r.pending.revision } : r.recovery?.abandoned;
       delete r.pending;
       r.recovery = { id: recoveryId, commandId, stage: "gathering", views: {}, errors: {}, ...identity ? { identity } : {}, ...abandoned ? { abandoned } : {} };
@@ -11781,7 +11809,7 @@ var RunController = class {
       const views = r.spec.members.map((m) => q.views[m]);
       if (o.decision === "resume" && (r.state === "stopped" || views.some((v) => v.stopped))) throw new RunGateConflict("a stopped run is never resumed");
       if (o.decision !== "stop" && views.some((v) => !v.present || v.gate.state === "preparing")) throw new RunGateConflict("Members without a prepared gate allow only stop");
-      if (Object.keys(r.commands).length >= MAX_COMMANDS) throw new ResourceExhausted("run command history is full");
+      if (!roomForCommand(r)) throw new ResourceExhausted("run command history is full");
       const revision2 = Math.max(r.revision, q.abandoned?.revision ?? 0, ...views.map((v) => v.maxRevision)) + 1;
       r.pending = issue(r, { commandId, kind: o.decision === "stop" ? "stop" : "pause", revision: revision2, acks: {}, errors: {}, recoveryId: q.id, expect: Object.fromEntries(views.filter((v) => v.present).map((v) => [v.spaceId, { revision: v.gate.revision, state: v.gate.state }])), ...o.decision === "resume" ? { then: "resume" } : {}, ...identity ? { identity } : {} });
       q.stage = "deciding";
@@ -12147,6 +12175,7 @@ function remoteRunMember(o) {
 }
 
 // src/workers.ts
+init_auth();
 init_documents();
 init_canonical();
 init_client();
@@ -12202,7 +12231,7 @@ var WorkerAssignments = class {
     const d = await this.o.host.snapshot(WorkerJournal, this.o.ctx);
     const incarnation = this.o.identity ? (await this.o.identity()).incarnation : null;
     const value = { authorityId: this.o.authorityId, incarnation, hostId, generation: d?.generation ?? 0, assignments: Object.values(d?.assignments ?? {}).filter((a) => a.hostId === hostId).sort((x, y) => x.assignmentId < y.assignmentId ? -1 : x.assignmentId > y.assignmentId ? 1 : 0) };
-    return { value, issuer: this.o.peerId, algorithm: this.o.signer.algorithm, signature: Buffer.from(await this.o.signer.sign(bytes8(value))).toString("base64") };
+    return { value, issuer: this.o.peerId, algorithm: this.o.signer.algorithm, signature: await signatureOf(this.o.signer, bytes8(value)) };
   }
   async list() {
     const d = await this.o.host.snapshot(WorkerJournal, this.o.ctx);
@@ -13433,9 +13462,9 @@ function applyOps(stmts, ops) {
 
 // src/store/sqlite.ts
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
-import { mkdirSync as mkdirSync6 } from "node:fs";
+import { mkdirSync as mkdirSync5 } from "node:fs";
 import { randomUUID as randomUUID5 } from "node:crypto";
-import { dirname as dirname6 } from "node:path";
+import { dirname as dirname5 } from "node:path";
 import { Worker } from "node:worker_threads";
 
 // src/store/parts.ts
@@ -14844,7 +14873,7 @@ var SqliteLedger = class {
 };
 var rowBytes = (ops) => ops.reduce((n, op) => n + ("value" in op ? op.value.length : 0) + 64, 0);
 function openFiles(path) {
-  mkdirSync6(dirname6(path), { recursive: true });
+  mkdirSync5(dirname5(path), { recursive: true });
   const lock = new DatabaseSync3(`${path}.owner`, { timeout: 0 });
   try {
     lock.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;");
@@ -15108,7 +15137,7 @@ function primaryReplication(store, journal, peer, o) {
 }
 
 // src/sync-spaces.ts
-import { mkdirSync as mkdirSync7 } from "node:fs";
+import { mkdirSync as mkdirSync6 } from "node:fs";
 import { join } from "node:path";
 
 // src/replica-control.ts
@@ -15379,13 +15408,14 @@ async function installAdmittedPermit(o) {
 }
 
 // src/replica-transport.ts
+init_auth();
 init_canonical();
 init_grants();
 import { randomBytes as randomBytes11 } from "node:crypto";
 var DOMAIN2 = { request: "phi-spaces/replica-sync/v1/request\n", response: "phi-spaces/replica-sync/v1/response\n" };
 var bytes11 = (kind, v) => Buffer.from(DOMAIN2[kind] + canonicalJson(v));
 var digest2 = (v) => digestJson(v ?? null);
-var sign2 = async (kind, value, signer) => ({ value, signature: Buffer.from(await signer.sign(bytes11(kind, value))).toString("base64") });
+var sign2 = async (kind, value, signer) => ({ value, signature: await signatureOf(signer, bytes11(kind, value)) });
 var verify2 = (kind, s, pin) => !!s && typeof s.signature === "string" && verifyDetached(pin.algorithm, pin.publicKey, bytes11(kind, s.value), s.signature);
 var ReplicaTransportRefused = class extends Error {
 };
@@ -15433,13 +15463,13 @@ async function openSyncSpace(o) {
   const c = o.config, now = o.now ?? Date.now;
   if (c.genesis.spaceId !== c.spaceId || c.genesis.authorityId !== o.authorityId) throw new Error(`replica configuration of ${c.alias} names another Space or authority`);
   if (!Number.isSafeInteger(c.port) || c.port < 1 || c.port > 65535 || !c.peers.length) throw new Error(`replica listener of ${c.alias} is not provisioned`);
-  mkdirSync7(c.dir, { recursive: true, mode: 448 });
+  mkdirSync6(c.dir, { recursive: true, mode: 448 });
   const journal = new PrimarySyncJournal(join(c.dir, "journal.sqlite"), c.genesis, { ...c.journal, self: o.hostId, assertStandby: assertSyncStandby(o.external, o.hostId) });
   const role = () => journal.config.primaryReplica === o.hostId ? "primary" : journal.config.standbyReplica === o.hostId ? "standby" : "excluded";
   const ips = new Set(c.peers.map((p) => p.ip)), transports = [];
   const listener = await serveSpace(
     { handleText: replicaSyncHandler({ journal: () => journal, signer: o.signer, self: o.hostId, remotes: c.peers, assertQuarantine: assertQuarantine(o.external, o.hostId, c.spaceId), now }) },
-    { listen: { host: o.bindIp, port: c.port }, connection: (s) => ips.has(String(s.remoteAddress).replace(/^::ffff:/, "")) ? {} : null, maxConnections: 4, maxFrameBytes: 1 << 20 }
+    { listen: { host: o.bindIp, port: c.port }, connection: (s) => ips.has(bareIp(String(s.remoteAddress))) ? {} : null, maxConnections: 4, maxFrameBytes: 1 << 20 }
   );
   let harness, stopGuard, poisoned = null, sealedListener;
   const assert = assertSyncPrimary(o.external, o.hostId, journal), harnessPath = join(c.dir, "harness.sqlite");
@@ -15625,6 +15655,7 @@ function sealedResolver(o) {
 }
 
 // src/configured-runtime.ts
+init_keys();
 init_grants();
 init_enroll();
 
@@ -15769,6 +15800,15 @@ init_core();
 init_spaces();
 init_enroll();
 var RESULT_RETENTION_MS = 7 * 24 * 3600 * 1e3;
+function commandRefusal(e) {
+  if (e.types !== void 0 && e.types !== null && !(Array.isArray(e.types) && e.types.length === 0)) return "a Command entry has no supertypes";
+  const f = e.fields ?? {};
+  if (typeof f.kind === "string" && f.kind.length > MAX_KIND) return `a command's kind has at most ${MAX_KIND} characters`;
+  if (typeof f.commandId === "string" && f.commandId.length > MAX_COMMAND_ID) return `a command id has at most ${MAX_COMMAND_ID} characters`;
+  return void 0;
+}
+var MAX_KIND = 64;
+var MAX_COMMAND_ID = 256;
 var str2 = (v) => typeof v === "string" && v !== "" ? v : void 0;
 var peerOf = (owner) => {
   try {
@@ -15964,8 +16004,9 @@ var ControlAccess = class {
     const a = c.args ?? {};
     switch (c.method) {
       case "write": {
-        const type = a.entry?.type;
-        return type === "Command" ? void 0 : deny("an admin writes only Command entries into the control space");
+        const e = a.entry;
+        if (e?.type !== "Command") return deny("an admin writes only Command entries into the control space");
+        return commandRefusal(e) === void 0 ? void 0 : deny(commandRefusal(e));
       }
       case "read":
       case "readAll":
@@ -16370,6 +16411,7 @@ async function startFederationHost(host, ctx, o) {
 }
 
 // src/tls-register.ts
+init_keys();
 import tls from "node:tls";
 import { createHash as createHash6 } from "node:crypto";
 var TlsRecoveryRegister = class {
@@ -16553,6 +16595,7 @@ var SshRecoveryRegister = class {
 };
 
 // src/control-host-change.ts
+init_auth();
 init_canonical();
 init_grants();
 var ControlHostChangeBlocked = class extends Error {
@@ -16560,7 +16603,7 @@ var ControlHostChangeBlocked = class extends Error {
 var bytes12 = (c) => Buffer.from("phi-spaces/control-host-change/v1\n" + canonicalJson(c));
 var id2 = (v) => typeof v === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(v);
 async function signControlHostChange(change, signer) {
-  return { change, algorithm: signer.algorithm, signature: Buffer.from(await signer.sign(bytes12(change))).toString("base64") };
+  return { change, algorithm: signer.algorithm, signature: await signatureOf(signer, bytes12(change)) };
 }
 function verifyControlHostChange(signed2, pinned) {
   const c = signed2?.change;
@@ -16607,6 +16650,7 @@ init_spaces();
 init_canonical();
 
 // src/configured-recovery.ts
+init_keys();
 import { join as join2, basename } from "node:path";
 
 // src/control-ack.ts
@@ -17225,6 +17269,7 @@ init_core();
 init_meter();
 
 // src/netcup-fencing.ts
+init_keys();
 import tls2 from "node:tls";
 import { createHash as createHash7 } from "node:crypto";
 import { closeSync as closeSync2, openSync as openSync2, renameSync as renameSync3, statSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync4 } from "node:fs";
@@ -17462,7 +17507,7 @@ async function serveFencing(adapter, o) {
   if (o.allowAddresses) {
     const allow = new Set(o.allowAddresses);
     server.prependListener("connection", (s) => {
-      if (!allow.has(String(s.remoteAddress).replace(/^::ffff:/, ""))) s.destroy();
+      if (!allow.has(bareIp(String(s.remoteAddress)))) s.destroy();
     });
   }
   await new Promise((resolve2, reject) => {
@@ -17531,7 +17576,7 @@ var TlsFencing = class {
 
 // src/container-fencing.ts
 import { execFile } from "node:child_process";
-import { existsSync as existsSync3, mkdirSync as mkdirSync8, readdirSync, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync7, readdirSync, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join3 } from "node:path";
 var ContainerFencingError = class extends Error {
 };
@@ -17587,7 +17632,7 @@ var ContainerFencing = class {
       state[hostId] = { restartPolicy: live.restartPolicy };
       this.save(state);
     }
-    mkdirSync8(join3(this.unitDir, pin.unit + ".d"), { recursive: true });
+    mkdirSync7(join3(this.unitDir, pin.unit + ".d"), { recursive: true });
     writeFileSync5(this.dropIn(pin), `# phi-spaces fencing: ${reason.replace(/\n/g, " ").slice(0, 200)}
 [Unit]
 ConditionPathExists=/nonexistent/phi-spaces-fenced
@@ -17993,6 +18038,7 @@ function controlRecoveryHandler(controller, member) {
 }
 
 // src/recovery-only.ts
+init_keys();
 import { basename as basename2, join as join4 } from "node:path";
 async function startRecoveryOnly(host, ctx, configFile, assertQuiesced) {
   const c = JSON.parse(privateFile(configFile).toString());
@@ -18496,18 +18542,21 @@ function withEventSink(host, sink) {
     has: (target, key2) => key2 === "conversation" || Reflect.has(target, key2)
   });
 }
-async function snapshotOf(harness, space, ctx) {
-  if (space === void 0) return harness.snapshot(Space, ctx);
+async function registeredId(harness, space, ctx) {
   const r = await harness.snapshot(Registry, ctx);
   const id3 = r?.aliases[space] ?? (r?.spaces[space] ? space : void 0);
+  return { id: id3, isDefault: id3 !== void 0 && id3 === r?.defaultSpaceId };
+}
+async function snapshotOf(harness, space, ctx) {
+  if (space === void 0) return harness.snapshot(Space, ctx);
+  const { id: id3, isDefault } = await registeredId(harness, space, ctx);
   if (id3 === void 0) return void 0;
-  return id3 === r?.defaultSpaceId ? harness.snapshot(Space, ctx) : harness.snapshot(NamedSpace, id3, ctx);
+  return isDefault ? harness.snapshot(Space, ctx) : harness.snapshot(NamedSpace, id3, ctx);
 }
 async function watchOf(harness, space, ctx) {
   if (space === void 0) return harness.watchDoc(Space, ctx);
-  const r = await harness.snapshot(Registry, ctx);
-  const id3 = r?.aliases[space] ?? (r?.spaces[space] ? space : void 0);
-  if (id3 === void 0 || id3 === r?.defaultSpaceId) return harness.watchDoc(Space, ctx);
+  const { id: id3, isDefault } = await registeredId(harness, space, ctx);
+  if (id3 === void 0 || isDefault) return harness.watchDoc(Space, ctx);
   return harness.watchDoc(NamedSpace, id3, ctx);
 }
 function serialized(fn) {
@@ -18911,7 +18960,7 @@ function createSpaces(spaces) {
 
 // agent/src/storage.ts
 import { mkdir, open as open2 } from "node:fs/promises";
-import { basename as basename3, dirname as dirname7, resolve } from "node:path";
+import { basename as basename3, dirname as dirname6, resolve } from "node:path";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { JsonlStorage } from "@earendil-works/pi-durable/storage/jsonl";
@@ -18928,14 +18977,14 @@ async function syncDirectory(path) {
 async function ensureDurableDirectory(path) {
   const absolute = resolve(path);
   const first = await mkdir(absolute, { recursive: true });
-  const boundary = dirname7(first ?? absolute);
-  for (let current = absolute; ; current = dirname7(current)) {
+  const boundary = dirname6(first ?? absolute);
+  for (let current = absolute; ; current = dirname6(current)) {
     await syncDirectory(current);
-    if (current === boundary || current === dirname7(current)) break;
+    if (current === boundary || current === dirname6(current)) break;
   }
 }
 async function openDurableSqliteDatabase(path) {
-  await ensureDurableDirectory(dirname7(resolve(path)));
+  await ensureDurableDirectory(dirname6(resolve(path)));
   const database = await openNodeSqliteDatabase(path);
   try {
     await database.exec("PRAGMA synchronous = FULL");
@@ -18951,7 +19000,7 @@ async function openDurableSqliteStorage(path) {
   const database = await openDurableSqliteDatabase(path);
   try {
     const storage = await SqliteStorage.open(database);
-    await syncDirectory(dirname7(resolve(path)));
+    await syncDirectory(dirname6(resolve(path)));
     return storage;
   } catch (error) {
     await database.close();

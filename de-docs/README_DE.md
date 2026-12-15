@@ -9,8 +9,8 @@
 > **Version 0.0.8** — immer noch quick & dirty, siehe das [Änderungsprotokoll](#änderungsprotokoll).
 
 Minimale Android-App, die mit Termux gebaute Programme (Node.js 26.4.0, bash, coreutils, git, ripgrep, fd, openssh,
-npm, `script` aus util-linux, …) einbettet, dazu einen **pi-durable**-Harness (`@earendil-works/pi-durable` 1.5.2 +
-pi-ai/chord 1.5.2, mit pi-coding-agent 1.5.2 für CLI und TUI im Paket) hinter einer kleinen
+npm, `script` aus util-linux, …) einbettet, dazu einen **pi-durable**-Harness (`@earendil-works/pi-durable` 1.10.0 +
+pi-ai/chord 1.10.0, mit pi-coding-agent 1.10.0 für CLI und TUI im Paket) hinter einer kleinen
 HTTP/SSE/WebSocket-Brücke (`runtime/server.mjs`). Die Oberfläche ist eine lokale WebView auf
 `http://127.0.0.1:<port>` (flüchtiger Port → `files/home/.pi-mobile/port`, Token → `…/token`).
 
@@ -19,7 +19,8 @@ Ende des Prozesses, `harness.resume()` setzt unterbrochene Läufe fort), ein `su
 die der aufrufenden Aufgabe gehören), Modellwahl pro Unterhaltung und Ausführungsumgebungen pro Unterhaltung —
 auch auf entfernten Hosts.
 
-Die Laufzeit legt die Pi-Pakete auf der Agent-Seite auf 1.5.2 fest, mit einem Chord (1.5.2) und ohne Overrides.
+Die Laufzeit legt die Pi-Pakete auf der Agent-Seite auf 1.10.0 fest, mit einem Chord (1.10.0) und ohne Overrides;
+das phi-spaces-Bundle ist gegen dieselbe Version gebaut (es lädt die Pi-Pakete aus `runtime/node_modules`).
 Remote-Unterhaltungen brauchen kein `pi-server`/`pi-client`: Sie sind Aufrufe über einen phi-spaces-Space
 (`runtime/remote-calls.mjs`). Werkzeug-Schemata verwenden `pi-schema`. Conversation-Watches ersetzen die entfernten
 APIs `watchEvents` und `viewState`; die Brücke behält den Verlauf des Protokolls seitenweise und reicht in sich
@@ -27,7 +28,9 @@ geschlossene Snapshots an die vorhandenen lokalen und entfernten Renderer weiter
 
 Bevor diese Laufzeit mit vorhandenen Daten startet, die SQLite-Datenbanken der Agents konsistent sichern.
 pi-durable 1.4.0 hat sie auf Schema 2 gehoben, das 1.3.0 und älter nicht öffnen können; 1.5.x bleibt bei Schema 2.
-Ein Zurückgehen hinter 1.4.0 braucht die Sicherung der Datenbank von davor.
+pi-durable 1.8.0 migriert sie beim ersten Start auf Schema 3 (schon 1.6.0 kennzeichnet ihre Aufgaben so, dass ein
+älterer Harness sie ablehnt): 1.5.x lehnt die Datei dann ab („SQLite schema version 3 is newer than supported
+version 2“). Ein Zurückgehen braucht die Sicherung der Datenbank von vor dem Upgrade.
 Die eigene phi-spaces-Datenbank ist nicht dieses Agent-Schema. Pakete zu installieren oder das Bundle aufzufrischen
 migriert vorhandene Laufzeitdaten nicht von selbst.
 
@@ -533,6 +536,18 @@ Die vollständige Bewertung und die Fakten zu den Upstream-Projekten stehen in A
 Remote-Sitzungen über einen Space statt über pi-server/pi-client, ein Space-Server auf dem Handy und die
 Space-Werkzeuge für den Chat des Handys.
 
+> **Vor dem Aktualisieren von einer früheren Version (Pi 1.5.x) die Datenbank sichern.** Diese Version läuft auf
+> Pi 1.10.0, das die Datenbank der Agents beim ersten Start auf Schema 3 migriert; danach lehnt die frühere Version
+> die Datei ab („SQLite schema version 3 is newer than supported version 2“), und zurück geht es nur mit der
+> Sicherung.
+> - Auf dem Handy: `files/home/.pi-mobile/harness.sqlite`.
+> - Auf jedem Remote-Host: `~/.pi-serverd/harness.sqlite`. Seine Laufzeit wird beim nächsten Verbinden aus der App
+>   neu installiert und die Datenbank dabei migriert: vor dem Verbinden sichern.
+>
+> Konsistent sichern: vorher die App (Beenden erzwingen) oder pi-serverd (**Server stoppen**) beenden und die Datei
+> zusammen mit ihren `-wal`- und `-shm`-Dateien kopieren, oder im laufenden Betrieb mit
+> `sqlite3 harness.sqlite ".backup harness.bak"` kopieren.
+
 **Spaces**
 
 - Das Handy betreibt einen eigenen Space-Server: Das APK enthält `phi-space-server` (Rust, für aarch64-linux-android
@@ -599,6 +614,15 @@ Space-Werkzeuge für den Chat des Handys.
 - Korrektur: Das APK hat `runtime/remote-calls.mjs` nicht paketiert, sodass node der App beim Start beendet wurde;
   `scripts/prepare-runtime.py` lehnt jetzt ein paketiertes Modul ab, das ein nicht paketiertes Nachbarmodul
   importiert.
+- Die Pi-Pakete der Agent-Seite gehen auf 1.10.0 (`pi-durable`, `pi-ai`, `chord`, `pi-coding-agent`, `pi-schema`),
+  zusammen mit phi-spaces und seinem Bundle. **Vorher `harness.sqlite` sichern** (auch auf Remote-Hosts, deren
+  Laufzeit beim nächsten Verbinden neu installiert wird): Die Datenbank wird beim ersten Start auf Schema 3 migriert,
+  1.5.x kann sie danach nicht mehr öffnen.
+- Der pi-Knopf **Aktualisieren** installiert die Versionen, die `runtime/package.json` festlegt, statt der neuesten
+  von npm, alle Earendil-Pakete zugleich: Vorher ließ er `pi-schema` aus und konnte das Handy auf eine Version
+  bringen, gegen die das Bundle nie gebaut oder getestet wurde (`runtime/test-pi-pins.mjs`).
+- `RemoteExecutionEnv` hat `flushDir` und antwortet auf `flushFile` mit einem Ergebnis, wie Pi 1.8 es von einem
+  `FileSystem` verlangt.
 
 ### 0.0.7 — 2026-11-04
 
@@ -689,8 +713,11 @@ Korrekturen.
 
 **pi-Aktualisierung in der App (Seite Konten)**
 
-- Zeigt die installierte pi-Version und prüft bei npm, ob es eine neuere gibt.
-- Der Knopf **Aktualisieren** führt `npm install @earendil-works/*@latest` direkt auf dem Handy aus (über
+- Zeigt die installierte pi-Version und, wenn ein Earendil-Paket in `node_modules` von `runtime/package.json`
+  abweicht, die dort festgelegte Version.
+- Der Knopf **Aktualisieren** installiert genau die Versionen, die `runtime/package.json` festlegt (jede
+  `@earendil-works/*`-Abhängigkeit, `pi-schema` eingeschlossen; `runtime/pi-pins.mjs`), nie die neueste von npm,
+  mit `--no-save --no-package-lock`, direkt auf dem Handy (über
   `node npm-cli.js`, am Problem mit dem Termux-Shebang vorbei).
 - npm install verwendet `--ignore-scripts`, um die Fehler des esbuild-Postinstall unter Android zu umgehen.
 - Der Fortschritt kommt Zeile für Zeile; bei einem Fehler werden die Ausgabe von npm und der Fehler gezeigt.

@@ -164,7 +164,7 @@ async function checkVersion() {
     elInstalled.textContent = v.installed ?? '?';
     if (v.updateAvailable) {
       elArrow.classList.remove('hidden');
-      elLatest.textContent = v.latest;
+      elLatest.textContent = v.pinned;
       elLatest.classList.remove('hidden');
       btnUpdate.classList.remove('hidden');
       elOk.classList.add('hidden');
