@@ -17,7 +17,7 @@ PACKAGE = SOURCE / 'spaces' if (SOURCE / 'spaces/scripts/bundle-mobile.mjs').is_
 RUNTIME = ROOT / 'runtime'
 ASSETS = ROOT / 'android/app/src/main/assets'
 FILES = ['server.mjs', 'common.mjs', 'remote-env.mjs', 'env-server.mjs', 'pi-serverd.mjs',
-         'space-keystore.mjs', 'spaces-mobile.mjs', 'remote-client.mjs', 'remote-provision.mjs', 'remote-state.mjs', 'remote-calls.mjs', 'phi-spaces.mjs', 'package.json',
+         'space-keystore.mjs', 'spaces-mobile.mjs', 'remote-client.mjs', 'remote-provision.mjs', 'remote-state.mjs', 'remote-calls.mjs', 'pi-pins.mjs', 'phi-spaces.mjs', 'package.json',
          'package-lock.json', 'public', 'node_modules', 'space-examples']
 
 source_available = (PACKAGE / 'scripts/bundle-mobile.mjs').is_file()
